@@ -30,14 +30,18 @@ from kimmdy.parsing import (
     read_edissoc,
 )
 from kimmdy.plugin_utils import (
+    _stats_for_bond,
     bondstats_from_csv,
+    calculate_forces,
     get_atomnrs_from_plumedid,
     get_atominfo_from_atomnrs,
+    get_bond_parameters,
     get_bondprm_from_atomtypes,
     eyring_prefactor,
     get_edissoc_from_atomnames,
     morse_transition_rate,
 )
+from kimmdy.topology.atomic import Bond
 from kimmdy.tasks import TaskFiles
 
 discover_plugins()
@@ -333,6 +337,115 @@ def test_homolysis_no_selected_bonds_returns_empty(homolysis_files, monkeypatch)
     # the cached empty bondstats are used without loading the trajectory again
     rc = _run_homolysis(top, bond_selection="resname XYZ", recompute_bondstats=False)
     assert rc.recipes == []
+
+
+## explicit bond parameters
+def _set_explicit_bond(top: Topology, bondkey: tuple[str, str], **params) -> None:
+    """Replace the bond of bondkey in top by one with explicit parameters."""
+    key = bondkey if bondkey in top.bonds else (bondkey[1], bondkey[0])
+    old = top.bonds[key]
+    top.bonds[key] = Bond(ai=old.ai, aj=old.aj, **params)
+
+
+def _bondtype_parameters(
+    top: Topology, bondkey: tuple[str, str]
+) -> tuple[float, float]:
+    """b0 and kb of the force field bondtype of a bond."""
+    params = get_bond_parameters(top, *bondkey)
+    assert params.source == "bondtype"
+    return params.b0, params.kb
+
+
+def test_get_bond_parameters_fallback(homolysis_files):
+    top = homolysis_files["top"]
+    bondkey = ("5", "7")
+    params = get_bond_parameters(top, *bondkey)
+    ai, aj = top.atoms["5"], top.atoms["7"]
+    bondtype = top.ff.bondtypes.get((ai.type, aj.type)) or top.ff.bondtypes.get(
+        (aj.type, ai.type)
+    )
+    assert params.source == "bondtype"
+    assert params.morse is None
+    assert params.b0 == float(bondtype.c0)
+    assert params.kb == float(bondtype.c1)
+    # the atom order does not matter
+    assert get_bond_parameters(top, "7", "5") == params
+
+
+def test_get_bond_parameters_explicit_harmonic(homolysis_files):
+    top = homolysis_files["top"]
+    _set_explicit_bond(top, ("5", "7"), funct="1", c0="0.1234", c1="123456.0")
+    params = get_bond_parameters(top, "5", "7")
+    assert params.source == "explicit_harmonic"
+    assert params.morse is None
+    assert params.b0 == 0.1234
+    assert params.kb == 123456.0
+
+
+def test_get_bond_parameters_explicit_morse(homolysis_files):
+    top = homolysis_files["top"]
+    _set_explicit_bond(top, ("5", "7"), funct="3", c0="0.15", c1="350.0", c2="20.0")
+    params = get_bond_parameters(top, "7", "5")
+    assert params.source == "explicit_morse"
+    assert params.b0 == 0.15
+    assert params.morse == (350.0, 20.0)
+    assert np.isclose(params.kb, 2 * 350.0 * 20.0**2)
+
+
+def test_get_bond_parameters_unsupported_funct_falls_back(homolysis_files):
+    top = homolysis_files["top"]
+    b0, kb = _bondtype_parameters(top, ("5", "7"))
+    _set_explicit_bond(top, ("5", "7"), funct="2", c0="0.2", c1="1000.0")
+    params = get_bond_parameters(top, "5", "7")
+    assert params.source == "bondtype (explicit funct 2 unsupported)"
+    assert (params.b0, params.kb) == (b0, kb)
+
+
+def test_stats_for_bond_explicit_morse_force(homolysis_files):
+    top = homolysis_files["top"]
+    _set_explicit_bond(top, ("5", "7"), funct="3", c0="0.15", c1="350.0", c2="20.0")
+    params = get_bond_parameters(top, "5", "7")
+    ds = np.array([0.149, 0.152, 0.155, 0.16])
+    stats = _stats_for_bond(
+        top=top,
+        bondkey=("5", "7"),
+        bond_id="5-7",
+        ds=ds,
+        edissoc=homolysis_files["edissoc"],
+        params=params,
+    )
+    ref = float(np.mean(calculate_forces(ds=ds, b0=0.15, edis=350.0, beta=20.0)))
+    assert np.isclose(stats["mean_f"], ref)
+    assert np.isclose(stats["harmonic_f"], ref)
+    assert stats["b0"] == 0.15
+
+
+@pytest.mark.parametrize("use_morse", [True, False])
+def test_homolysis_uses_explicit_bond_parameters(homolysis_files, use_morse):
+    top = homolysis_files["top"]
+    default = _rates(_run_homolysis(top, use_morse=use_morse))
+    bondkey = sorted(default, key=lambda b: int(b[0]))[0]
+    b0, kb = _bondtype_parameters(top, bondkey)
+    # a shorter b0 stretches the bond, which raises its rate
+    _set_explicit_bond(top, bondkey, funct="1", c0=f"{b0 - 0.01}", c1=f"{kb}")
+    explicit = _rates(_run_homolysis(top, use_morse=use_morse))
+    assert explicit.keys() == default.keys()
+    assert explicit[bondkey] > default[bondkey]
+    for bond, rate in default.items():
+        if bond != bondkey:
+            assert explicit[bond] == rate
+
+
+def test_homolysis_logs_bond_parameter_summary(homolysis_files, caplog):
+    top = homolysis_files["top"]
+    _set_explicit_bond(top, ("5", "7"), funct="1", c0="0.15", c1="200000.0")
+    caplog.set_level(logging.INFO, logger="test_homolysis")
+    rc = _run_homolysis(top, bond_exclude="H* O*")
+    n = len(rc.recipes)
+    assert (
+        f"Bond parameters of {n} bonds: bondtype: {n - 1}, explicit_harmonic: 1"
+        in caplog.text
+    )
 
 
 ## homolysis rate calculation

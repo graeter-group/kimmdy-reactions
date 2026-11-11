@@ -4,14 +4,16 @@ from pathlib import Path
 import numpy as np
 from kimmdy.parsing import read_edissoc
 from kimmdy.plugin_utils import (
+    BondParameters,
     atom_nrs_from_selection,
+    bond_forces,
+    bond_parameter_summary,
     bondstats_from_csv,
     bondstats_to_csv,
     calculate_beta,
     calculate_bondstats_from_trajectory,
-    calculate_forces,
-    calculate_harmonic_forces,
     eyring_prefactor,
+    get_bond_parameters,
     get_edissoc_from_atomnames,
     harmonic_rates_from_forces,
     load_trajectory_universe,
@@ -144,20 +146,14 @@ class Homolysis(ReactionPlugin):
             logger.info(
                 f"check_bound: skipping {len(unbound)} bonds that are no longer bound."
             )
+        sources = Counter()
         for bondkey, stats in self.bondstats.items():
             ai = top.atoms[bondkey[0]]
             aj = top.atoms[bondkey[1]]
-            typekey = (ai.type, aj.type)
-            bondtype = top.ff.bondtypes.get(typekey)
-            if bondtype is None:
-                typekey = (aj.type, ai.type)
-                bondtype = top.ff.bondtypes.get(typekey)
-            if bondtype is None or bondtype.c0 is None or bondtype.c1 is None:
-                m = f"Bond type {typekey} for atoms {ai.nr} and {aj.nr} not found in force field."
-                logger.error(m)
-                raise ValueError(m)
-            b0 = float(bondtype.c0)
-            kb = float(bondtype.c1)
+            params = get_bond_parameters(top, bondkey[0], bondkey[1])
+            sources[params.source] += 1
+            b0 = params.b0
+            kb = params.kb
             edis = get_edissoc_from_atomnames(
                 atomnames=[ai.atom, aj.atom], edissoc=edissoc, residue=ai.residue
             )
@@ -170,13 +166,17 @@ class Homolysis(ReactionPlugin):
             elif stats.get("harmonic_f") is not None:
                 force = stats["harmonic_f"]
             else:
-                # harmonic forces are linear, so the force at the
-                # mean distance is the mean force
-                force = calculate_harmonic_forces(
-                    ds=np.array([stats["mean_d"]]), b0=b0, k=kb
+                # harmonic forces are linear, so the force at the mean
+                # distance is the mean force (approximately for explicit
+                # Morse bonds)
+                force = bond_forces(
+                    ds=np.array([stats["mean_d"]]),
+                    params=params,
+                    edis=edis,
+                    morse=False,
                 )[0]
             if overwrite:
-                force = self.overwrite_force(force, stats["mean_d"], b0, kb, edis, beta)
+                force = self.overwrite_force(force, stats["mean_d"], params, edis)
             # set negative average forces to 0
             force = max(force, 0)
 
@@ -210,27 +210,32 @@ class Homolysis(ReactionPlugin):
                 )
             )
 
+        logger.info(bond_parameter_summary(sources))
         return RecipeCollection(recipes)
 
     def overwrite_force(
         self,
         force: float,
         mean_d: float,
-        b0: float,
-        kb: float,
+        params: BondParameters,
         edis: float,
-        beta: float,
     ) -> float:
         """Apply b0_overwrite and f0_overwrite (mainly for testing) to a bond force."""
         if self.config.b0_overwrite != 0.0:
             # bondstats forces belong to the force field b0, so with an
             # offset the force is evaluated at the mean distance
-            ds = np.array([mean_d])
-            b0 = b0 + self.config.b0_overwrite
-            if self.config.use_morse:
-                force = calculate_forces(ds=ds, b0=b0, edis=edis, beta=beta)[0]
-            else:
-                force = calculate_harmonic_forces(ds=ds, b0=b0, k=kb)[0]
+            shifted = BondParameters(
+                b0=params.b0 + self.config.b0_overwrite,
+                kb=params.kb,
+                morse=params.morse,
+                source=params.source,
+            )
+            force = bond_forces(
+                ds=np.array([mean_d]),
+                params=shifted,
+                edis=edis,
+                morse=self.config.use_morse,
+            )[0]
         return force - self.config.f0_overwrite
 
     def rate_parameters(self, logger) -> tuple[float, float]:
@@ -274,6 +279,8 @@ class Homolysis(ReactionPlugin):
             "and stride settings are not applied. If these settings changed, "
             "or you want to replace cached PLUMED-based statistics with "
             "trajectory-based statistics, set recompute_bondstats: true. "
+            "Forces in bondstats cached by older KIMMDY versions use force "
+            "field bondtypes instead of explicit bond parameters. "
             "Check the intended bond selection and sampling settings first."
         )
         self.logger.warning(m)
